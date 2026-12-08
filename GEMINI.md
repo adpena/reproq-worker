@@ -1,7 +1,7 @@
 # Gemini Project Context: reproq-worker
 
 ## Project Overview
-`reproq-worker` is a production-grade, deterministic background task execution service written in Go. It is designed to act as a scalable backend for Django 6.0's Tasks API, replacing traditional brokers like Celery or RQ with a Postgres-backed queue.
+`reproq-worker` is a Go background task execution service for Django's Tasks API. It uses a PostgreSQL-backed queue with fenced leases and retries. See [execution and effect state](ARCHITECTURE.md#execution-and-effect-state) for retry guarantees.
 
 ### Core Technologies
 - **Language**: Exact patched Go version selected in `go.mod` for canonical checks/builds.

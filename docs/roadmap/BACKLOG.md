@@ -218,7 +218,7 @@ Acceptance criteria
 | --- | --- |
 | Priority | P1 |
 | Type | Feature |
-| Impact | Deterministic replay is only possible by result_id |
+| Impact | Re-enqueueing a stored task originally required its result ID |
 | Touchpoints | `cmd/reproq/main.go`, `internal/queue/queue.go` |
 | Status | Completed (2025-12-30) |
 
@@ -230,7 +230,7 @@ Add a replay path that takes a spec_hash and re-enqueues the most recent matchin
 
 Acceptance criteria
 - `reproq replay --spec-hash <hash>` re-enqueues a task.
-- Clear errors for missing hashes or ambiguous matches.
+- Use the greatest matching result ID and report missing hashes.
 
 ### BL-011: CLI and documentation parity audit
 | Field | Value |

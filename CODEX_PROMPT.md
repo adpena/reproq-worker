@@ -1,11 +1,11 @@
-PROJECT: Deterministic Go Worker + Scalable Queue Backend for Django 6.0 Tasks
+PROJECT: Go Worker and PostgreSQL Queue Backend for Django Tasks
 
 ROLE:
 You are an expert Go systems engineer building a production-grade background job runner.
 This system will act as an execution backend for Django 6.0's new Tasks API.
 It must combine:
 - a Celery/RQ-like distributed queue
-- deterministic / replayable execution semantics
+- canonical task identity and explicit re-enqueue
 - strong observability and operational safety
 
 HIGH-LEVEL GOAL:
@@ -31,7 +31,7 @@ CORE CONCEPTS:
 - RunSpec: immutable JSON definition of a task run
 - spec_hash: sha256 hash of canonical RunSpec JSON
 - task_runs table: queue + result storage
-- Deterministic execution wrapper (container or process-based)
+- Bounded execution wrapper (container or process-based)
 
 REQUIRED FEATURES:
 
@@ -74,9 +74,9 @@ REQUIRED FEATURES:
 - Max attempts configurable per RunSpec
 - Failed tasks re-queued until attempts exhausted
 
-6. DETERMINISM & REPLAY
+6. TASK IDENTITY & REPLAY
 - Compute spec_hash from canonical JSON
-- Store spec_json verbatim
+- Store and verify the canonical spec bytes alongside the queryable JSON
 - Provide a CLI or function to re-enqueue a run from spec_hash or result_id
 
 7. OBSERVABILITY
@@ -103,7 +103,7 @@ DELIVERABLES:
   - architecture
   - execution flow
   - how it integrates with Django Tasks
-  - how determinism/replay works
+  - how canonical identity, re-enqueue and lease fencing work
 
 QUALITY BAR:
 This should feel like a serious alternative to Celery/RQ:

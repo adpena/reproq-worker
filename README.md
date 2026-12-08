@@ -5,7 +5,7 @@
 
 **The high-performance Go-based execution engine for Reproq Tasks.**
 
-Reproq Worker is a production-grade, deterministic background task runner. It works in tandem with [Reproq Django](https://github.com/adpena/reproq-django) to provide a seamless background task experience for Python applications.
+Reproq Worker runs Python background tasks from a PostgreSQL queue with lease-based ownership and retry. It works with [Reproq Django](https://github.com/adpena/reproq-django).
 
 ---
 
@@ -47,10 +47,10 @@ then `REPROQ_DATABASE_URL`, then an explicit flag.
 ## ✅ Why Reproq (vs Celery, RQ, Huey)
 
 - **No extra broker**: Postgres only; no Redis/RabbitMQ to operate.
-- **Deterministic dedupe**: Identical tasks are coalesced via spec hashing.
+- **Active deduplication**: Eligible queued and running tasks with the same canonical spec can share one run.
 - **Operationally lean**: One worker binary, predictable schema.
 
-If you need complex routing, multi-broker support, or a large existing Celery ecosystem, Celery may still be the better fit. Reproq optimizes for low overhead and determinism.
+If you need complex routing, multi-broker support, or a large existing Celery ecosystem, Celery may still be the better fit. Reproq focuses on low overhead and a small operational footprint.
 
 ---
 
@@ -122,7 +122,7 @@ Starts the periodic task scheduler for definitions assigned to the `go` provider
 ./reproq beat --dsn "postgres://..." --once
 ```
 Use `--once` for cron-driven or low-memory environments.
-Beat locks due definitions with `FOR UPDATE SKIP LOCKED`, then calls the single Django migration-owned SQL enqueue function. The occurrence identity is the definition name plus its nominal UTC instant; a completed, failed or cancelled occurrence is never recreated by that identity. Independent occurrences may overlap even when their canonical task hashes match.
+Beat locks due definitions with `FOR UPDATE SKIP LOCKED`, then calls the Django migration-owned SQL enqueue function. The pair of definition name and nominal UTC instant is unique across retained occurrences, including terminal rows. Independent occurrences may overlap even when their canonical task hashes match.
 
 An overdue Go definition produces one occurrence for its stored `next_run_at`, then advances to the first cron instant after database time. Unzoned expressions use UTC; `TZ=` / `CRON_TZ=` expressions preserve their named zone and daylight-saving behavior. Optional `pg_cron` definitions call the same SQL function with a UTC trigger-minute identity and use the native provider's late/missed-trigger behavior. Go beat leaves those definitions alone. The SDK owns registration and explicit provider assignment; historical `unassigned` definitions require an operator decision before scheduling.
 Set `REPROQ_MEMORY_LOG_INTERVAL=60s` to capture beat memory stats.
@@ -133,7 +133,7 @@ on wildcards or explicit ranges. Sunday is 0. Wrapping ranges, macros, L/#/?,
 and single-value N/step extensions are rejected consistently with the SDK.
 
 ### `replay`
-Manually re-enqueues a task by result ID or spec hash (latest match).
+Copies the stored task specification into a new detached run by result ID or by the greatest result ID matching a spec hash. Active deduplication can reject the insert. The new run reads whatever application state its task code accesses at execution time.
 
 ```bash
 ./reproq replay --dsn "..." --id 12345
@@ -339,8 +339,8 @@ by default. Apply the schema-v2 queue migrations before starting the worker.
 
 ### Claiming Strategy
 The worker uses a `FOR UPDATE SKIP LOCKED` query to atomically claim tasks.
-1. **Priority**: High priority tasks are claimed first.
-2. **FIFO**: Among equal priority, older tasks (`enqueued_at`) are claimed first.
+1. **Priority**: Each claim ranks eligible lockable tasks by effective priority within one queue. Effective priority includes aging when configured.
+2. **Tie-breaks**: Equal effective priority is ordered by `enqueued_at` and then result ID.
 3. **Concurrency Control**: It respects `lock_key` plus `concurrency_key`/`concurrency_limit` caps.
 4. **Queue Pauses**: It skips queues marked paused in `reproq_queue_controls`.
 
@@ -355,6 +355,8 @@ active members finish.
 - **Heartbeat**: While a task runs, the worker updates its `leased_until` timestamp every `heartbeat-seconds`.
 - **Reclaim**: Expired claims return to `READY` if their stored attempt budget permits, or become `FAILED` / `CANCELLED`. Every exit from `RUNNING` clears owner, token and lease. Late work from an earlier claim cannot acknowledge a newer attempt.
 - **Canonical tasks**: Version 1 runs execute the SDK's stored canonical bytes after hash, semantic JSON and operational projection checks. Historical version 0 runs keep their original payload and hash. This runtime refuses to claim, retry or replay legacy work before spending an attempt or creating a lease. Drain queued legacy work with the old runtime before cutover, or reconcile it through an explicitly audited operator action. Terminal history remains readable; startup never rewrites it.
+
+A worker can lose its lease after an external service accepts a request. Fencing protects queue state and task results. For retry-safe external effects, use a stable operation ID supported by the provider or reconcile an ambiguous outcome before repeating the effect. See [execution and effect state](ARCHITECTURE.md#execution-and-effect-state).
 
 ---
 

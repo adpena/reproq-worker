@@ -42,11 +42,11 @@
                 <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div class="p-4 bg-white border border-slate-200 rounded-xl shadow-sm">
                         <h3 class="font-bold text-emerald-600 mb-1">Low Latency</h3>
-                        <p class="text-sm text-slate-500">Atomic polling with SKIP LOCKED ensures sub-millisecond task pickup.</p>
+                        <p class="text-sm text-slate-500">Atomic claims skip locked rows so consumers can keep working concurrently.</p>
                     </div>
                     <div class="p-4 bg-white border border-slate-200 rounded-xl shadow-sm">
-                        <h3 class="font-bold text-emerald-600 mb-1">Self-Healing</h3>
-                        <p class="text-sm text-slate-500">Built-in lease reaper and heartbeat system prevents zombie tasks.</p>
+                        <h3 class="font-bold text-emerald-600 mb-1">Fenced Leases</h3>
+                        <p class="text-sm text-slate-500">An expired claim cannot record a task result.</p>
                     </div>
                 </div>
             </section>
@@ -59,11 +59,11 @@
                         <p class="text-sm text-slate-500">No Redis/RabbitMQ. One datastore, one worker.</p>
                     </div>
                     <div class="p-4 bg-white border border-slate-200 rounded-xl">
-                        <h3 class="font-bold text-emerald-600 mb-1">Self-Healing</h3>
-                        <p class="text-sm text-slate-500">Leases expire and reclaim automatically when workers die.</p>
+                        <h3 class="font-bold text-emerald-600 mb-1">Lease Recovery</h3>
+                        <p class="text-sm text-slate-500">Workers can reclaim expired claims on their configured queues.</p>
                     </div>
                 </div>
-                <p class="text-sm text-slate-600 mt-4">If you need complex routing or multi-broker support, Celery may still fit better. Reproq optimizes for determinism and low operational overhead.</p>
+                <p class="text-sm text-slate-600 mt-4">If you need complex routing or multi-broker support, Celery may still fit better. Reproq focuses on low operational overhead.</p>
             </section>
 
             <section id="installation" class="mb-16 prose prose-slate max-w-none">
@@ -96,14 +96,14 @@ uv run python manage.py reproq worker</pre>
                 <pre>./reproq beat --dsn $DB_URL --interval 30s</pre>
 
                 <h3 class="text-xl font-bold mt-8">replay</h3>
-                <p>Re-enqueues a task.</p>
+                <p>Copies a stored task into a new detached run. An active matching run can block insertion.</p>
                 <pre>./reproq replay --id 12345
 ./reproq replay --spec-hash &lt;hash&gt;</pre>
 
                 <h3 class="text-xl font-bold mt-8">cancel</h3>
                 <p>Request cancellation of a running task.</p>
                 <pre>./reproq cancel --id 12345</pre>
-                <p>Cancellation is enforced on the next worker heartbeat; cancelled runs are recorded as <code>FAILED</code> with a <code>kind=cancelled</code> error payload.</p>
+                <p>A running worker observes cancellation at heartbeat. Finalized cancellations are recorded as <code>CANCELLED</code>. A cancellation request blocks a late success acknowledgement.</p>
 
                 <h3 class="text-xl font-bold mt-8">triage</h3>
                 <p>List, inspect, and retry failed tasks.</p>
@@ -152,8 +152,8 @@ uv run python manage.py reproq worker</pre>
                             <svg class="w-6 h-6" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path></svg>
                         </div>
                         <div>
-                            <h4 class="font-bold text-slate-900">Deterministic Deduplication</h4>
-                            <p class="text-sm text-slate-600">Built-in spec hashing ensures that identical tasks are coalesced rather than duplicated, maintaining strict idempotency.</p>
+                            <h4 class="font-bold text-slate-900">Active Task Deduplication</h4>
+                            <p class="text-sm text-slate-600">Matching eligible runs can share one active task. Safe retries of external effects use idempotency or reconciliation.</p>
                         </div>
                     </div>
 
@@ -163,7 +163,7 @@ uv run python manage.py reproq worker</pre>
                         </div>
                         <div>
                             <h4 class="font-bold text-slate-900">Self-Healing Leases</h4>
-                            <p class="text-sm text-slate-600">Tasks are claimed with a heartbeat-backed lease. If a worker process dies, the system automatically returns the task to the queue after the lease expires.</p>
+                            <p class="text-sm text-slate-600">Heartbeat-backed leases let the worker recover expired claims within the stored attempt budget.</p>
                         </div>
                     </div>
                 </div>

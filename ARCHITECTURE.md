@@ -31,7 +31,7 @@ it contains no independent schema initializer or migration runner.
 The binary supports multiple subcommands:
 *   `worker`: The primary execution node. Polls the database for READY tasks and executes them.
 *   `beat`: The scheduler. Enqueues `PeriodicTask` entries into the `task_runs` table based on cron expressions.
-*   `replay`: Utility to re-enqueue a specific task by its ID.
+*   `replay`: Attempts to enqueue a new detached run from the stored specification by result ID or latest matching spec hash.
 *   `cancel`: Marks a running task as cancellation requested.
 *   `triage`: Lists, inspects, and retries failed tasks.
 *   `limit`: Manages rate limits in the database.
@@ -49,7 +49,20 @@ Encapsulates all PostgreSQL interaction using `pgx`.
 Orchestrates the lifecycle of a worker:
 *   **Concurrency**: Uses a buffered channel as a semaphore to limit simultaneous tasks.
 *   **Heartbeat**: Spawns a dedicated goroutine for every running task to renew its lease in the database.
-*   **Exponential Backoff**: Implements a `2^attempt * base_delay` backoff for failed tasks.
+*   **Exponential Backoff**: For task failures, schedules the next eligible attempt with a 30-second initial delay, doubling up to one hour.
+
+### Execution and effect state
+
+The worker owns the queue transitions. Application code owns its database writes and provider requests. The two can diverge when an attempt loses its connection or lease.
+
+| Queue transition | Invariant | External effect |
+| --- | --- | --- |
+| `READY` → `RUNNING` | Claim increments the attempt count and issues a new token. | May start when the executor runs. |
+| `RUNNING` → `SUCCESSFUL` | The current owner and token can commit the return value while the lease is unexpired. | The executor reported success. Provider acceptance and downstream delivery can have separate meanings. |
+| `RUNNING` → `READY` | Retry or lease recovery clears the current token and uses the stored attempt budget. | The prior effect may already have happened. |
+| `RUNNING` → `FAILED` or `CANCELLED` | Terminal handling clears the token. Cancellation wins over a late queue success. | Prior effects remain possible, including after a cooperative cancellation request. |
+
+The SDK's active deduplication applies to eligible queued and running rows with an identical specification. A stable application operation ID serves a different purpose: it identifies the same intended external effect across attempts. Use a unique constraint and the same transaction for local database effects. For provider calls, use provider-side idempotency within its documented window or reconcile uncertain outcomes. An SMTP disconnect after message data can occur after the server accepted the message. [SMTP DATA termination](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.5.3.2.6)
 
 ### Executor (`internal/executor`)
 Invokes the Django task executor:
@@ -92,8 +105,8 @@ Registry of active worker nodes. Used for monitoring and telemetry in the Django
 
 ## 4. Reliability Invariants
 
-1.  **Lease Protection**: A task can only be finalized if the worker still holds the current token and a valid, non-expired lease.
-2.  **Occurrence Identity**: The database enforces one row per periodic definition and nominal UTC instant across all statuses. Separate occurrences with the same canonical hash remain separate runs.
+1.  **Lease Protection**: A worker acknowledgement of a running attempt requires the current token, owner and an unexpired lease.
+2.  **Occurrence Identity**: The database enforces one retained row per periodic definition and nominal UTC instant across all statuses. Separate occurrences with the same canonical hash remain separate runs.
 3.  **Atomic Scheduling**: `beat` enqueues and updates the `next_run_at` in a single database transaction.
 4.  **Provider Semantics**: Go coalesces one overdue nominal tick and advances after database time while preserving configured cron zones. Native `pg_cron` uses UTC trigger-minute identity and its own late/missed-trigger behavior.
 5.  **Single DDL Authority**: Django migration 0003 owns the SQL primitive and schema v2 marker. Runtime checks exact public relations, raw migration-history cardinality and immutable function identity before queue use; the worker performs no DDL.
