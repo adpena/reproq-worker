@@ -54,6 +54,9 @@ func TestWorkerCapabilityCommandUsesRuntimeProtocolContract(t *testing.T) {
 	if capability.Operations["worker_python_bin"] != 1 {
 		t.Fatal("worker did not advertise explicit executor Python selection")
 	}
+	if capability.Operations["replay_policy"] != 1 {
+		t.Fatal("worker did not advertise guarded replay")
+	}
 }
 
 func cliChild(t *testing.T, commandName, dsn string, arguments ...string) ([]byte, error) {

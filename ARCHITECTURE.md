@@ -64,6 +64,15 @@ The worker owns the queue transitions. Application code owns its database writes
 
 The SDK's active deduplication applies to eligible queued and running rows with an identical specification. A stable application operation ID serves a different purpose: it identifies the same intended external effect across attempts. Use a unique constraint and the same transaction for local database effects. For provider calls, use provider-side idempotency within its documented window or reconcile uncertain outcomes. An SMTP disconnect after message data can occur after the server accepted the message. [SMTP DATA termination](https://www.rfc-editor.org/rfc/rfc5321.html#section-4.5.3.2.6)
 
+Detached replay locks the selected source and refuses a reserved
+`reproq_replay_policy` marker or malformed metadata. Replay by spec hash
+checks the latest matching row, even when an older match could be replayed.
+Allowed replays retain the source expiry and check it against the database
+clock after locking the source. Same-row retries keep their metadata and can
+continue. The capability report lists this protection as
+`operations.replay_policy: 1`. Replace older operator binaries before relying
+on it, as those binaries can still create a detached run without a receipt.
+
 ### Executor (`internal/executor`)
 Invokes the Django task executor:
 *   **Protocol**: Communicates via `stdin` (JSON payload) and `stdout` (JSON result).

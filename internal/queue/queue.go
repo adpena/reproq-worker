@@ -20,6 +20,8 @@ var ErrNoTasks = errors.New("no tasks available")
 var ErrLeaseLost = errors.New("task lease expired or belongs to another claim")
 var ErrCancelRequested = errors.New("owned task claim has a cancellation request")
 var ErrLegacySpec = errors.New("legacy spec_version 0 cannot be claimed, retried or replayed by this runtime; drain queued legacy work with the old runtime before cutover or perform an explicitly audited reconciliation; historical payloads and hashes are unchanged")
+var ErrReplayProtected = errors.New("task replay is disabled by its retained replay policy")
+var ErrReplayExpired = errors.New("expired tasks cannot be replayed")
 
 const dueReadyPredicate = `tr.status='READY' AND tr.attempts<tr.max_attempts
 	AND COALESCE(tr.run_after,'-infinity'::timestamptz)<=clock_timestamp()
@@ -447,19 +449,32 @@ func (s *Service) replaySelected(ctx context.Context, predicate string, value an
 	defer func() { _ = tx.Rollback(ctx) }()
 	var sourceID int64
 	var version int
-	if err := tx.QueryRow(ctx, "SELECT result_id,spec_version FROM public.task_runs WHERE "+predicate+" ORDER BY result_id DESC LIMIT 1 FOR UPDATE", value).Scan(&sourceID, &version); err != nil {
+	var replayBlocked bool
+	if err := tx.QueryRow(ctx, `SELECT result_id,spec_version,COALESCE(
+      jsonb_typeof(metadata_json) <> 'object' OR metadata_json ? 'reproq_replay_policy', true)
+      FROM public.task_runs WHERE `+predicate+" ORDER BY result_id DESC LIMIT 1 FOR UPDATE", value).Scan(&sourceID, &version, &replayBlocked); err != nil {
 		return 0, 0, err
 	}
 	if err := requireCurrentSpecVersion(version); err != nil {
 		return 0, 0, err
 	}
+	// A present policy must never be treated as an opt-in to replay. Unknown
+	// values fail closed so an older worker cannot relax a future policy.
+	if replayBlocked {
+		return 0, 0, ErrReplayProtected
+	}
 	var newID int64
 	err = tx.QueryRow(ctx, `INSERT INTO public.task_runs
         (backend_alias,queue_name,priority,spec_json,spec_hash,task_path,status,max_attempts,timeout_seconds,
-         lock_key,concurrency_key,concurrency_limit,canonical_spec_text,spec_version,dedupe_active,periodic_provider)
+         lock_key,concurrency_key,concurrency_limit,canonical_spec_text,spec_version,dedupe_active,periodic_provider,expires_at)
         SELECT backend_alias,queue_name,priority,spec_json,spec_hash,task_path,'READY',max_attempts,timeout_seconds,
-         lock_key,concurrency_key,concurrency_limit,canonical_spec_text,spec_version,dedupe_active,periodic_provider
-        FROM public.task_runs WHERE result_id=$1 RETURNING result_id`, sourceID).Scan(&newID)
+         lock_key,concurrency_key,concurrency_limit,canonical_spec_text,spec_version,dedupe_active,periodic_provider,expires_at
+        FROM public.task_runs WHERE result_id=$1
+        AND (expires_at IS NULL OR expires_at>clock_timestamp())
+        RETURNING result_id`, sourceID).Scan(&newID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, 0, ErrReplayExpired
+	}
 	if err != nil {
 		return 0, 0, err
 	}
