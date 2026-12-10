@@ -126,6 +126,14 @@ Use this checklist when exposing `/metrics`, `/healthz`, or `/events` in product
    - `curl -H "Authorization: Bearer <token>" http://127.0.0.1:9090/healthz`
 8. If you must conserve memory, set `LOW_MEMORY_MODE=1` to disable the metrics/health/events server entirely.
 
+When metrics serving is enabled, compare `reproq_exec_duration_seconds` (wall time) with
+`reproq_executor_process_cpu_seconds` (user plus system CPU time). Linux also reports
+`reproq_executor_process_peak_rss_bytes` when the OS provides it. The subprocess
+histograms observe available usage when the OS reaps a task process, including failures.
+Compatibility probes are excluded.
+Linux wait accounting can include previously reaped descendants. Use cgroup memory
+for total service usage and limits.
+
 <a id="unreleased-executor-interpreter-binding"></a>
 
 ## Executor interpreter binding

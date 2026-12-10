@@ -121,6 +121,7 @@ func (e *ShellExecutor) Execute(ctx context.Context, claim Claim, payload json.R
 		cmd.Stdin = bytes.NewReader(payload)
 	}
 	stdoutBuf, stderrBuf, waitErr := runBoundedProcess(ctx, cmd, e.MaxStdoutBytes, e.MaxStderrBytes)
+	observeProcessUsage(cmd.ProcessState)
 	if ctx.Err() != nil {
 		return nil, stdoutBuf.String(), stderrBuf.String(), ctx.Err()
 	}

@@ -17,6 +17,9 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 )
 
 // Re-execute this test binary as a real protocol subprocess. No Python or
@@ -226,6 +229,42 @@ func TestExecutorNonzeroExitOverridesSuccess(t *testing.T) {
 	}
 }
 
+func TestExecutorObservesReapedTaskUsage(t *testing.T) {
+	ctx := context.Background()
+	before := histogramSampleCount(t, processCPUTime)
+	probe := helperExecutor(t, "capabilities")
+	if err := probe.CheckCompatibility(ctx); err != nil {
+		t.Fatal(err)
+	}
+	probe.PythonBin = filepath.Join(t.TempDir(), "missing-python")
+	if _, _, _, err := probe.Execute(ctx, testClaim(), json.RawMessage(`{}`), time.Second); err == nil {
+		t.Fatal("missing executable started")
+	}
+	if got := histogramSampleCount(t, processCPUTime); got != before {
+		t.Fatalf("startup and probe changed the sample count: got %d, want %d", got, before)
+	}
+	for _, mode := range []string{"flags", "exit-failure"} {
+		e := helperExecutor(t, mode)
+		_, _, _, err := e.Execute(ctx, testClaim(), json.RawMessage(`{}`), time.Second)
+		if mode == "flags" && err != nil || mode == "exit-failure" && !errors.Is(err, ErrProcessExit) {
+			t.Fatalf("unexpected %s result: %v", mode, err)
+		}
+		before++
+		if got := histogramSampleCount(t, processCPUTime); got != before {
+			t.Fatalf("%s sample count: got %d, want %d", mode, got, before)
+		}
+	}
+}
+
+func histogramSampleCount(t *testing.T, histogram prometheus.Histogram) uint64 {
+	t.Helper()
+	metric := &dto.Metric{}
+	if err := histogram.Write(metric); err != nil {
+		t.Fatal(err)
+	}
+	return metric.GetHistogram().GetSampleCount()
+}
+
 func TestExecutorOverflowCannotBecomeValidPrefix(t *testing.T) {
 	e := helperExecutor(t, "overflow-prefix")
 	e.MaxStdoutBytes = len(`{"ok":true,"return":0}`)
@@ -294,6 +333,7 @@ func TestExecutorBoundsWaitAndTerminatesOwnedDescendants(t *testing.T) {
 				timeout = 2 * time.Second
 			}
 			done := make(chan error, 1)
+			samplesBefore := histogramSampleCount(t, processCPUTime)
 			started := time.Now()
 			go func() { _, _, _, err := e.Execute(ctx, testClaim(), json.RawMessage(`{}`), timeout); done <- err }()
 			var pid int
@@ -333,6 +373,9 @@ func TestExecutorBoundsWaitAndTerminatesOwnedDescendants(t *testing.T) {
 				}
 			case <-time.After(4 * time.Second):
 				t.Fatal("executor blocked on descendant's pipe")
+			}
+			if got := histogramSampleCount(t, processCPUTime); got != samplesBefore+1 {
+				t.Fatalf("reaped process sample count: got %d, want %d", got, samplesBefore+1)
 			}
 			if time.Since(started) > timeout+2*time.Second {
 				t.Fatal("execution exceeded bounded cleanup allowance")
