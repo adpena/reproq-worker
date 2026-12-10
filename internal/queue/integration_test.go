@@ -100,6 +100,47 @@ func TestHasDueTasksSkipsLiveSharedKeyHoldersAcrossQueues(t *testing.T) {
 	}
 }
 
+func TestClaimOnlyRechecksCapacityForSharedKeys(t *testing.T) {
+	ctx, fixture, _, name := ownedFencedQueue(t)
+	unkeyed := insertFencedFixture(t, fixture, name, 2, nil, nil, 0)
+	key := name + ":unlimited"
+	keyed := insertFencedFixture(t, fixture, name, 1, nil, &key, 0)
+
+	trace := &historyQueryTrace{}
+	configuration := fixture.Config()
+	configuration.MinConns = 0
+	configuration.MinIdleConns = 0
+	configuration.MaxConns = 1
+	configuration.ConnConfig.Tracer = trace
+	pool, err := pgxpool.NewWithConfig(ctx, configuration)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	service, err := NewService(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	before := trace.calls.Load()
+	task, err := service.Claim(ctx, "claim-probe", name, 60, 0)
+	if err != nil || task == nil || task.ResultID != unkeyed {
+		t.Fatalf("claim unkeyed = %v, %v", task, err)
+	}
+	unkeyedCalls := trace.calls.Load() - before
+	before = trace.calls.Load()
+	task, err = service.Claim(ctx, "claim-probe", name, 60, 0)
+	if err != nil || task == nil || task.ResultID != keyed {
+		t.Fatalf("claim keyed = %v, %v", task, err)
+	}
+	keyedCalls := trace.calls.Load() - before
+	t.Logf("claim SQL calls: unkeyed=%d keyed=%d", unkeyedCalls, keyedCalls)
+	if keyedCalls-unkeyedCalls != 2 {
+		t.Fatalf("expected advisory lock and capacity check only for keyed work; unkeyed=%d keyed=%d",
+			unkeyedCalls, keyedCalls)
+	}
+}
+
 func TestQueueIntegration(t *testing.T) {
 	dsn := testdatabase.URL(t)
 

@@ -54,6 +54,7 @@ func StartCollector(ctx context.Context, pool *pgxpool.Pool, interval time.Durat
 		interval = defaultInterval
 	}
 	go func() {
+		var poolWaits int64
 		for {
 			start := time.Now()
 			if err := collectTaskMetrics(ctx, pool); err != nil {
@@ -69,7 +70,7 @@ func StartCollector(ctx context.Context, pool *pgxpool.Pool, interval time.Durat
 				logWarn(logger, "Concurrency metrics collection failed", err)
 			}
 			collectSystemMetrics()
-			collectPoolMetrics(pool)
+			poolWaits = collectPoolMetrics(pool, poolWaits)
 
 			wait := interval - time.Since(start)
 			if wait < 0 {
@@ -92,13 +93,15 @@ func collectSystemMetrics() {
 	runner.WorkerMemUsage.Set(float64(m.HeapAlloc)) // Heap allocation (RSS via logs on Linux).
 }
 
-func collectPoolMetrics(pool *pgxpool.Pool) {
+func collectPoolMetrics(pool *pgxpool.Pool, previousWaits int64) int64 {
 	if pool == nil {
-		return
+		return previousWaits
 	}
 	stat := pool.Stat()
 	runner.DBPoolConnectionsInUse.Set(float64(stat.AcquiredConns()))
-	runner.DBPoolWaitCount.Add(float64(stat.EmptyAcquireCount()))
+	waits := stat.EmptyAcquireCount()
+	runner.DBPoolWaitCount.Add(float64(waits - previousWaits))
+	return waits
 }
 
 func collectTaskMetrics(ctx context.Context, pool *pgxpool.Pool) error {

@@ -154,7 +154,9 @@ func (s *Service) Claim(ctx context.Context, workerID string, queueName string, 
 				break
 			}
 		}
-		if eligible {
+		if eligible && len(keys) != 0 {
+			// Unkeyed claims have no shared-key capacity to check. The
+			// selected task row remains locked through the transition.
 			// This statement begins after the key locks, so it sees any prior
 			// claimant that committed while the candidate was being selected.
 			err = tx.QueryRow(ctx, `SELECT `+availableClaimKeysSQL("$1::text", "$2::text", "$3::integer"),
