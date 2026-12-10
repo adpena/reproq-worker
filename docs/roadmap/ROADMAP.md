@@ -2,11 +2,11 @@
 
 ## Current baseline
 
-[Worker v0.0.149](https://github.com/adpena/reproq-worker/releases/tag/v0.0.149)
-and [Django SDK 0.1.536](https://pypi.org/project/reproq-django/0.1.536/)
-are qualified together in the TEA Data app. SDK 0.1.536 defaults to v0.0.148.
-Use the explicit v0.0.149 tag and the platform artifact checksum for that
-pair. The SDK's installer metadata owns its default Worker pin.
+[Worker v0.0.150](https://github.com/adpena/reproq-worker/releases/tag/v0.0.150)
+and [Django SDK 0.1.539](https://pypi.org/project/reproq-django/0.1.539/)
+are the released pair. SDK 0.1.539 defaults to v0.0.150. Use the explicit
+tag and platform artifact checksum for deployment. The SDK's installer
+metadata owns its default Worker pin.
 The worker uses protocol 2 and checks the schema-v2 queue
 contract before taking work. Committed Django migrations own that schema.
 The Go queue uses `REPROQ_DATABASE_URL`, and Python tasks keep their separate
@@ -38,6 +38,24 @@ Compare bounded polling and notification-assisted waiting on otherwise
 identical workloads. Record queue delay, empty claims, database connections,
 idle memory and recovery after missed notifications. Include overlapping
 consumers and shared task keys before assigning a performance benefit.
+
+For Linux cohosting, measure the worker and its task subprocesses separately.
+Record process PSS and anonymous RSS and sample cgroup memory, CPU throttling
+and web latency before and during realistic tasks. Configured concurrency
+bounds simultaneous task executors. Measure their descendants and thread
+counts separately. Go's container-aware `GOMAXPROCS` applies
+to Go execution only. On a fractional CPU quota, use the runtime default as
+the baseline and measure a reversible `GOMAXPROCS=1` candidate before changing
+a deployment. A Go memory limit has its own heap and GC tradeoff and leaves
+Python memory outside its accounting.
+[Go container scheduling](https://go.dev/blog/container-aware-gomaxprocs) ·
+[Go garbage collection](https://go.dev/doc/gc-guide) ·
+[Linux cgroup v2](https://docs.kernel.org/admin-guide/cgroup-v2.html)
+
+Use blocking notifications with a bounded durable scan for delayed jobs and
+missed notifications. Keep the separate lease recovery timer. Measure the steady idle scan rate
+and pickup latency before changing the bounds. Check the CPU profile before
+adding a runtime or compiler optimization.
 
 1. For the next candidate, run `make check` with the Go patch in
    `go.mod` and the pinned linter. Run `make test-integration` against an owned
