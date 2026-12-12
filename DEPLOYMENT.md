@@ -103,8 +103,46 @@ Reproq Django includes a management command that automatically generates optimiz
 uv run python manage.py reproq systemd
 ```
 
-### Manual Setup
-If you prefer to write your own unit files...
+### Linux worker shutdown and recovery
+
+For an orderly stop, have the supervisor deliver SIGTERM to the Go worker
+first. Allow more than `worker.shutdown_timeout` before forced cleanup.
+Signalling every process immediately can interrupt a task during its grace
+period. Each executor starts in its own process group. If the worker dies
+abruptly, the supervisor must clean up all remaining processes in the
+dedicated service cgroup before replacement.
+
+Rehearse on a disposable service with one slot, separate test queue and
+business databases, and no other consumers. Use a 1-second heartbeat,
+5-second lease and 8-second shutdown timeout to observe renewal during grace.
+For systemd, inspect the fixture unit with
+`systemctl show "$unit" -p MainPID -p ControlGroup -p KillMode -p SendSIGKILL -p TimeoutStopUSec`.
+Verify which process receives the first signal and which descendants remain
+in scope for cleanup. Record PIDs and start times for the worker, executor
+and a child process.
+
+1. **Drain.** Block a task after it commits a business effect keyed by a
+   unique operation ID. Request a service stop, then enqueue another task.
+   Verify lease renewal, release the first task within grace and check it
+   succeeded on attempt one. The next task should remain `READY` until restart.
+   Let it finish before the next case.
+2. **Hard stop.** Repeat with a fresh operation ID and two allowed attempts.
+   Kill only the fixture worker after commit and before acknowledgement.
+   Check whether the old executor or child survives. Fail containment if
+   either can still run when the supervisor declares cleanup complete.
+   In a separate trial with a fresh operation ID, force a whole-service
+   stop and verify the old cgroup is empty.
+3. **Recover after each hard stop.** Hold restart until the old processes
+   are gone and the lease has expired on the database clock.
+   Use `./reproq reclaim --dry-run --json` against the isolated
+   `REPROQ_DATABASE_URL` to check eligibility across that database. Restart
+   with automatic reclaim enabled. Verify attempt two uses the original
+   result ID and canonical spec, clears the lease on success and reconciles
+   the same business effect. A permitted detached replay creates a separate run.
+
+Other consumers can reclaim expired leases independently. Use a transaction,
+provider idempotency key or reconciliation to prevent duplicate effects even
+when the previous executor is gone.
 
 ## 6. Metrics/Health Hardening Runbook
 Use this checklist when exposing `/metrics`, `/healthz`, or `/events` in production.

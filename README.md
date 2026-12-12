@@ -307,7 +307,7 @@ by default. Apply the schema-v2 queue migrations before starting the worker.
 ### Worker Tuning
 | Flag | Default | Description |
 | :--- | :--- | :--- |
-| `--concurrency` | `10` | Maximum number of concurrent tasks to execute. |
+| `--concurrency` | `10` | Maximum simultaneous task attempts managed by this live worker. |
 | `--lease-seconds` | `300` | Duration of the lease acquired on a task. Worker must heartbeat before this expires. |
 | `--heartbeat-seconds` | `60` | Frequency at which the worker updates the lease for running tasks. |
 | `--reclaim-interval-seconds` | `60` | Frequency at which the worker checks for and resets expired leases (zombie tasks). Set to `0` to disable. |
@@ -320,6 +320,12 @@ heartbeats keep renewing their leases. The configured `worker.shutdown_timeout`
 includes executor termination and result acknowledgement. The worker reserves
 up to 1.1 seconds of that budget for process-tree cleanup. Tasks interrupted by
 shutdown use their stored attempt budgets and the same fenced retry path.
+
+On Linux, killing only the worker PID can leave Python executors and their
+descendants running outside a replacement worker's slots. Lease fencing
+protects queue updates. A business effect may already have committed.
+[Qualify service shutdown and recovery](DEPLOYMENT.md#linux-worker-shutdown-and-recovery)
+before relying on a supervisor to contain those processes.
 
 `PRIORITY_AGING_FACTOR` can also set the default for `--priority-aging-factor`.
 
