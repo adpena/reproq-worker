@@ -104,10 +104,12 @@ func (s *Service) Claim(ctx context.Context, workerID string, queueName string, 
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 	excluded := []int64{}
+	// PostgreSQL keeps the target savepoint after ROLLBACK TO. Each skip
+	// releases the candidate's locks and refunds any token before retrying.
+	if _, err := tx.Exec(ctx, "SAVEPOINT claim_candidate"); err != nil {
+		return nil, err
+	}
 	for range 32 {
-		if _, err := tx.Exec(ctx, "SAVEPOINT claim_candidate"); err != nil {
-			return nil, err
-		}
 		var id int64
 		var taskPath string
 		var lockKey, concurrencyKey *string
@@ -196,9 +198,6 @@ func (s *Service) Claim(ctx context.Context, workerID string, queueName string, 
 			if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT claim_candidate"); err != nil {
 				return nil, err
 			}
-			if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT claim_candidate"); err != nil {
-				return nil, err
-			}
 			continue
 		}
 		var task TaskRun
@@ -223,9 +222,6 @@ func (s *Service) Claim(ctx context.Context, workerID string, queueName string, 
 			// Rate-limit arbitration can wait. Eligibility must still hold after
 			// every wait; refund token consumption and skip this candidate.
 			if _, err := tx.Exec(ctx, "ROLLBACK TO SAVEPOINT claim_candidate"); err != nil {
-				return nil, err
-			}
-			if _, err := tx.Exec(ctx, "RELEASE SAVEPOINT claim_candidate"); err != nil {
 				return nil, err
 			}
 			claimBlocked.WithLabelValues("eligibility").Inc()

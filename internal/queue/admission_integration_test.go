@@ -2,12 +2,87 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+type claimSavepointTrace struct {
+	calls, saves, rollbacks, releases int
+}
+
+func (trace *claimSavepointTrace) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	trace.calls++
+	switch data.SQL {
+	case "SAVEPOINT claim_candidate":
+		trace.saves++
+	case "ROLLBACK TO SAVEPOINT claim_candidate":
+		trace.rollbacks++
+	case "RELEASE SAVEPOINT claim_candidate":
+		trace.releases++
+	}
+	return ctx
+}
+
+func (*claimSavepointTrace) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+func TestClaimReusesSavepointAcrossContendedCandidates(t *testing.T) {
+	ctx, fixture, _, name := ownedFencedQueue(t)
+	locker, err := fixture.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer locker.Rollback(ctx)
+	if _, err := locker.Exec(ctx, "SELECT pg_advisory_xact_lock(pg_catalog.hashtextextended($1,0))", "reproq:concurrency:"+name); err != nil {
+		t.Fatal(err)
+	}
+
+	trace := &claimSavepointTrace{}
+	config := fixture.Config()
+	config.MinConns, config.MinIdleConns, config.MaxConns = 0, 0, 1
+	config.ConnConfig.Tracer = trace
+	pool, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	service := newTestService(t, pool)
+	for i := range 3 {
+		insertFencedFixture(t, fixture, name, i, nil, &name, 1)
+	}
+	want := insertFencedFixture(t, fixture, name, 3, nil, nil, 0)
+	for _, skipped := range []int{3, 32} {
+		if skipped == 32 {
+			for i := 4; i <= 32; i++ {
+				insertFencedFixture(t, fixture, name, i, nil, &name, 1)
+			}
+			// This runnable task must stay outside the 32-candidate budget.
+			insertFencedFixture(t, fixture, name, 33, nil, nil, 0)
+		}
+		before := acknowledgedCounter(t, claimBlocked.WithLabelValues("key_lock"))
+		*trace = claimSavepointTrace{}
+		start := time.Now()
+		task, err := service.Claim(ctx, "contended", name, 60, 0)
+		t.Logf("skipped=%d elapsed=%s SQL=%+v", skipped, time.Since(start), *trace)
+		if skipped == 3 {
+			if err != nil || task == nil || task.ResultID != want {
+				t.Fatalf("unrelated task not claimed: %v %v", task, err)
+			}
+		} else if !errors.Is(err, ErrNoTasks) || task != nil {
+			t.Fatalf("scan budget exceeded: %v %v", task, err)
+		}
+		if delta := acknowledgedCounter(t, claimBlocked.WithLabelValues("key_lock")) - before; delta != float64(skipped) {
+			t.Fatalf("blocked count = %v, want %d", delta, skipped)
+		}
+		if trace.saves != 1 || trace.rollbacks != skipped || trace.releases != 0 {
+			t.Errorf("expected one reusable savepoint and %d rollbacks, got %+v", skipped, *trace)
+		}
+	}
+}
 
 func waitForSQLCondition(t *testing.T, ctx context.Context, pool *pgxpool.Pool, query string, arguments ...any) {
 	t.Helper()
