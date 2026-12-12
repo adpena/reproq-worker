@@ -24,7 +24,13 @@ var (
 )
 
 // Bound pipe draining even if a descendant retains a standard-stream handle.
-const processWaitDelay = time.Second
+const (
+	processWaitDelay        = time.Second
+	processTerminationGrace = 100 * time.Millisecond
+
+	// ProcessCleanupBudget covers process-group termination and pipe draining.
+	ProcessCleanupBudget = processTerminationGrace + processWaitDelay
+)
 
 func validLeaseToken(token string) bool {
 	if len(token) != 36 || token[8] != '-' || token[13] != '-' || token[18] != '-' || token[23] != '-' {

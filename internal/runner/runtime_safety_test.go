@@ -54,8 +54,7 @@ func runOwnedTask(t *testing.T, q *outcomeQueue, e *outcomeExecutor, task *queue
 	publisher := &recordingPublisher{}
 	r := New(cfg, q, e, slog.New(slog.NewTextHandler(io.Discard, nil)), publisher)
 	r.pool <- struct{}{}
-	r.wg.Add(1)
-	r.runTask(context.Background(), task)
+	r.runTask(context.Background(), context.Background(), task)
 	return publisher
 }
 
@@ -214,15 +213,97 @@ func TestRunnerPreservesTaskExceptionFromFailedExecutorProcess(t *testing.T) {
 }
 
 func TestRunnerBoundsShutdownWait(t *testing.T) {
-	r := &Runner{cfg: &config.Config{ShutdownTimeout: 20 * time.Millisecond}}
-	r.wg.Add(1)
-	defer r.wg.Done()
+	r := &Runner{cfg: &config.Config{ShutdownTimeout: 20 * time.Millisecond}, pool: make(chan struct{}, 2)}
+	r.pool <- struct{}{}
+	ctx, stopTasks := context.WithCancelCause(context.Background())
+	defer stopTasks(nil)
 	started := time.Now()
-	if err := r.waitForTasks(); err == nil {
+	if err := r.waitForTasks(stopTasks); err == nil {
 		t.Fatal("unresponsive execution did not fail bounded shutdown")
 	}
 	if time.Since(started) > time.Second {
 		t.Fatal("shutdown exceeded its bound")
+	}
+	if !errors.Is(context.Cause(ctx), errWorkerShutdown) || len(r.pool) != 1 {
+		t.Fatal("shutdown neither cancelled the executor nor preserved its occupied slot")
+	}
+}
+
+type shutdownQueue struct {
+	outcomeQueue
+	task   *queue.TaskRun
+	claims int
+}
+
+func (q *shutdownQueue) Claim(context.Context, string, string, int, float64) (*queue.TaskRun, error) {
+	q.claims++
+	return q.task, nil
+}
+
+type shutdownExecutor struct {
+	fakeExecutor
+	started chan struct{}
+	finish  chan struct{}
+}
+
+func (e *shutdownExecutor) Execute(ctx context.Context, _ executor.Claim, _ json.RawMessage, _ time.Duration) (*executor.ResultEnvelope, string, string, error) {
+	close(e.started)
+	select {
+	case <-e.finish:
+		if err := ctx.Err(); err != nil {
+			return nil, "", "", err
+		}
+		return &executor.ResultEnvelope{Ok: true}, "", "", nil
+	case <-ctx.Done():
+		return nil, "", "", ctx.Err()
+	}
+}
+
+func TestRunnerShutdownDrainsOrInterruptsAnActiveClaim(t *testing.T) {
+	for _, mode := range []string{"finishes", "hangs"} {
+		t.Run(mode, func(t *testing.T) {
+			task := ownedTask(t)
+			sealRunnerFixture(t, task)
+			cfg := config.DefaultConfig()
+			cfg.MaxConcurrency = 1
+			cfg.ReclaimIntervalSeconds = 0
+			cfg.QueueNames = []string{task.QueueName}
+			cfg.AllowedTaskModules = []string{"allowed."}
+			cfg.ShutdownTimeout = executor.ProcessCleanupBudget + 500*time.Millisecond
+			q := &shutdownQueue{task: task}
+			e := &shutdownExecutor{started: make(chan struct{}), finish: make(chan struct{})}
+			r := New(cfg, q, e, slog.New(slog.NewTextHandler(io.Discard, nil)), nil)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- r.Start(ctx) }()
+			select {
+			case <-e.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("claim did not start")
+			}
+			cancel()
+			if mode == "finishes" {
+				close(e.finish)
+			}
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("worker failed to stop")
+			}
+			if q.claims != 1 || len(r.pool) != 0 {
+				t.Fatalf("claims = %d, occupied slots = %d", q.claims, len(r.pool))
+			}
+			if mode == "finishes" && (!q.successCalled || q.failureCalled) {
+				t.Fatal("in-flight result did not complete during grace")
+			}
+			if mode == "hangs" && (q.successCalled || !q.retry || !strings.Contains(string(q.failureJSON), `"kind":"worker_shutdown"`)) {
+				t.Fatalf("shutdown did not record a retryable interruption: %s", q.failureJSON)
+			}
+		})
 	}
 }
 

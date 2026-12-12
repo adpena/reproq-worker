@@ -16,7 +16,6 @@ import (
 	"reproq-worker/internal/queue"
 	"strconv"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -25,6 +24,8 @@ import (
 )
 
 var (
+	errWorkerShutdown = errors.New("worker shutdown interrupted task")
+
 	tasksProcessed = promauto.NewCounterVec(prometheus.CounterOpts{
 		Name: "reproq_tasks_processed_total",
 		Help: "Total number of tasks processed",
@@ -38,7 +39,6 @@ type Runner struct {
 	validator *executor.Validator
 	logger    *slog.Logger
 	publisher events.Publisher
-	wg        sync.WaitGroup
 	pool      chan struct{} // Concurrency limiter
 	queueIdx  int
 	wakeups   <-chan struct{}
@@ -83,6 +83,13 @@ func New(cfg *config.Config, q QueueService, exec executor.IExecutor, logger *sl
 }
 
 func (r *Runner) Start(ctx context.Context) (result error) {
+	// Stop intake on a shutdown signal and keep active attempts and their
+	// acknowledgements under the runner's ownership until its budget expires.
+	completionCtx, stopCompletions := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopCompletions()
+	activeCtx, stopTasks := context.WithCancelCause(completionCtx)
+	defer stopTasks(nil)
+
 	ctx, cancel := context.WithCancel(ctx)
 	var listenerError error
 	var watcherDone chan struct{}
@@ -96,6 +103,7 @@ func (r *Runner) Start(ctx context.Context) (result error) {
 					err = errors.New("notification source ended without a failure reason")
 				}
 				listenerError = err
+				stopTasks(err)
 				cancel() // Also interrupts in-flight SQL and executor compatibility checks.
 			case <-ctx.Done():
 			}
@@ -153,28 +161,31 @@ func (r *Runner) Start(ctx context.Context) (result error) {
 
 	// Simple round-robin or fair polling across configured queues
 	idle := false
-	for {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
-			r.logger.Info("Shutdown requested, waiting for tasks...")
-			return r.waitForTasks()
+			continue
 		case r.pool <- struct{}{}:
-			// Acquired a slot in the pool
-			task, err := r.pollWhenReady(ctx, idle)
-			idle = errors.Is(err, queue.ErrNoTasks)
-			if err != nil {
-				<-r.pool // Release slot
-				if !idle {
-					r.logger.Error("Polling error", "error", err)
-				}
-				r.sleep(ctx, idle)
-				continue
-			}
-
-			r.wg.Add(1)
-			go r.runTask(ctx, task)
 		}
+		if ctx.Err() != nil {
+			<-r.pool
+			break
+		}
+		task, err := r.pollWhenReady(ctx, idle)
+		idle = errors.Is(err, queue.ErrNoTasks)
+		if err != nil {
+			<-r.pool
+			if !idle && ctx.Err() == nil {
+				r.logger.Error("Polling error", "error", err)
+			}
+			r.sleep(ctx, idle)
+			continue
+		}
+
+		go r.runTask(activeCtx, completionCtx, task)
 	}
+	r.logger.Info("Shutdown requested, waiting for tasks...")
+	return r.waitForTasks(stopTasks)
 }
 
 func (r *Runner) reclaimExpired(ctx context.Context) {
@@ -188,26 +199,38 @@ func (r *Runner) reclaimExpired(ctx context.Context) {
 	dbOpDuration.WithLabelValues("reclaim").Observe(time.Since(started).Seconds())
 }
 
-func (r *Runner) waitForTasks() error {
-	done := make(chan struct{})
-	go func() { r.wg.Wait(); close(done) }()
-	select {
-	case <-done:
-		return nil
-	default:
-	}
+func (r *Runner) waitForTasks(stopTasks context.CancelCauseFunc) error {
 	shutdownTimeout := r.cfg.ShutdownTimeout
 	if shutdownTimeout <= 0 {
 		shutdownTimeout = config.DefaultConfig().ShutdownTimeout
 	}
-	timer := time.NewTimer(shutdownTimeout)
-	defer timer.Stop()
-	select {
-	case <-done:
-		return nil
-	case <-timer.C:
-		return fmt.Errorf("tasks did not stop within shutdown timeout %s", shutdownTimeout)
+	hardDeadline := time.NewTimer(shutdownTimeout)
+	defer hardDeadline.Stop()
+	grace := time.NewTimer(max(0, shutdownTimeout-executor.ProcessCleanupBudget))
+	defer grace.Stop()
+	graceEnded := grace.C
+
+	// Reserving every slot joins the active attempts and acknowledgements
+	// without a waiter goroutine that can outlive the shutdown budget.
+	reserved := 0
+	defer func() {
+		for range reserved {
+			<-r.pool
+		}
+	}()
+	for reserved < cap(r.pool) {
+		select {
+		case r.pool <- struct{}{}:
+			reserved++
+		case <-graceEnded:
+			stopTasks(errWorkerShutdown)
+			graceEnded = nil
+		case <-hardDeadline.C:
+			stopTasks(errWorkerShutdown)
+			return fmt.Errorf("tasks did not stop within shutdown timeout %s", shutdownTimeout)
+		}
 	}
+	return nil
 }
 
 func (r *Runner) pollWhenReady(ctx context.Context, idle bool) (*queue.TaskRun, error) {
@@ -300,11 +323,8 @@ func (r *Runner) sleep(ctx context.Context, allowWake bool) {
 	}
 }
 
-func (r *Runner) runTask(ctx context.Context, task *queue.TaskRun) {
-	defer func() {
-		<-r.pool
-		r.wg.Done()
-	}()
+func (r *Runner) runTask(ctx, completionParent context.Context, task *queue.TaskRun) {
+	defer func() { <-r.pool }()
 
 	logger := r.logger.With("result_id", task.ResultID, "spec_hash", task.SpecHash)
 
@@ -321,7 +341,7 @@ func (r *Runner) runTask(ctx context.Context, task *queue.TaskRun) {
 	if specErr != nil {
 		err := specErr
 		logger.Error("Invalid task spec", "error", err)
-		completionCtx, compCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		completionCtx, compCancel := context.WithTimeout(completionParent, 10*time.Second)
 		defer compCancel()
 		if status, ack := r.failTask(completionCtx, task, err, "invalid_spec", "", false, nil); ack {
 			r.recordFailureCompletion(task, status)
@@ -331,7 +351,7 @@ func (r *Runner) runTask(ctx context.Context, task *queue.TaskRun) {
 	}
 	if err := r.validator.Validate(specTaskPath); err != nil {
 		logger.Warn("Task rejected by validator", "task_path", specTaskPath, "error", err)
-		completionCtx, compCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		completionCtx, compCancel := context.WithTimeout(completionParent, 10*time.Second)
 		defer compCancel()
 		if status, ack := r.failTask(completionCtx, task, err, "security_violation", specTaskPath, false, nil); ack {
 			r.recordFailureCompletion(task, status)
@@ -349,8 +369,10 @@ func (r *Runner) runTask(ctx context.Context, task *queue.TaskRun) {
 	var cancelRequested atomic.Bool
 
 	// Heartbeat
+	heartbeatDone := make(chan struct{})
 	if r.cfg.HeartbeatSeconds > 0 {
 		go func() {
+			defer close(heartbeatDone)
 			ticker := time.NewTicker(time.Duration(r.cfg.HeartbeatSeconds) * time.Second)
 			defer ticker.Stop()
 			for {
@@ -376,6 +398,8 @@ func (r *Runner) runTask(ctx context.Context, task *queue.TaskRun) {
 				}
 			}
 		}()
+	} else {
+		close(heartbeatDone)
 	}
 
 	execStart := time.Now()
@@ -385,9 +409,10 @@ func (r *Runner) runTask(ctx context.Context, task *queue.TaskRun) {
 	}
 	env, stdout, stderr, err := r.executor.Execute(execCtx, executor.Claim{ResultID: task.ResultID, Attempt: task.Attempts, WorkerID: r.cfg.WorkerID, LeaseToken: task.LeaseToken}, payload, timeout)
 	cancel() // Stop heartbeat work before attempting a terminal transition.
+	<-heartbeatDone
 	execDuration.WithLabelValues(task.QueueName).Observe(time.Since(execStart).Seconds())
 
-	completionCtx, compCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	completionCtx, compCancel := context.WithTimeout(completionParent, 10*time.Second)
 	defer compCancel()
 
 	logsURI := r.persistExecutionLogs(task, stdout, stderr)
@@ -423,10 +448,14 @@ func (r *Runner) runTask(ctx context.Context, task *queue.TaskRun) {
 	}
 	isTaskException := env != nil && !env.Ok && errors.Is(err, executor.ErrProcessExit) && !errors.Is(err, executor.ErrProtocol)
 	if err != nil && !isTaskException {
-		logger.Error("Execution pipeline error", "error", err)
-		// Internal infrastructure error or timeout
+		kind := "infra_error"
+		if errors.Is(err, context.Canceled) && errors.Is(context.Cause(execCtx), errWorkerShutdown) {
+			kind = "worker_shutdown"
+			err = errWorkerShutdown
+		}
+		logger.Error("Execution pipeline error", "error", err, "kind", kind)
 		errObj, _ := json.Marshal(map[string]interface{}{
-			"kind":    "infra_error",
+			"kind":    kind,
 			"message": err.Error(),
 			"at":      time.Now(),
 		})

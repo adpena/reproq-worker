@@ -30,7 +30,7 @@ func (p *processTree) terminate() error {
 	if errors.Is(err, syscall.ESRCH) {
 		return os.ErrProcessDone
 	}
-	time.Sleep(100 * time.Millisecond)
+	time.Sleep(processTerminationGrace)
 	killErr := syscall.Kill(group, syscall.SIGKILL)
 	if killErr != nil && !errors.Is(killErr, syscall.ESRCH) {
 		return killErr

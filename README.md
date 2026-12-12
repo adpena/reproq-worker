@@ -315,6 +315,12 @@ by default. Apply the schema-v2 queue migrations before starting the worker.
 | `--python-bin` | `python3` | Executor executable for capability checks and tasks. Overrides `worker.python_bin`; the Django SDK supplies its selected interpreter by default. |
 | `--priority-aging-factor` | `60` | Seconds of waiting per priority point (0 disables aging). |
 
+SIGTERM or SIGINT stops new claims and lets active tasks finish while their
+heartbeats keep renewing their leases. The configured `worker.shutdown_timeout`
+includes executor termination and result acknowledgement. The worker reserves
+up to 1.1 seconds of that budget for process-tree cleanup. Tasks interrupted by
+shutdown use their stored attempt budgets and the same fenced retry path.
+
 `PRIORITY_AGING_FACTOR` can also set the default for `--priority-aging-factor`.
 
 ### Beat Tuning

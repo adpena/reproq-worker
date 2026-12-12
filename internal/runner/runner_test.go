@@ -452,7 +452,6 @@ func TestRunnerRejectsUnauthorizedTask(t *testing.T) {
 	r := New(cfg, q, exec, logger, nil)
 
 	r.pool <- struct{}{}
-	r.wg.Add(1)
 
 	task := &queue.TaskRun{
 		ResultID:  1,
@@ -461,7 +460,7 @@ func TestRunnerRejectsUnauthorizedTask(t *testing.T) {
 		SpecHash:  "hash",
 	}
 	sealRunnerFixture(t, task)
-	r.runTask(context.Background(), task)
+	r.runTask(context.Background(), context.Background(), task)
 
 	if !q.failureCalled {
 		t.Fatal("expected CompleteFailure to be called")
@@ -540,7 +539,6 @@ func TestRunnerHandlesCancellation(t *testing.T) {
 	r := New(cfg, q, exec, logger, nil)
 
 	r.pool <- struct{}{}
-	r.wg.Add(1)
 
 	task := &queue.TaskRun{
 		ResultID:    1,
@@ -551,7 +549,7 @@ func TestRunnerHandlesCancellation(t *testing.T) {
 		MaxAttempts: 1,
 	}
 	sealRunnerFixture(t, task)
-	r.runTask(context.Background(), task)
+	r.runTask(context.Background(), context.Background(), task)
 
 	if !q.failureCalled {
 		t.Fatal("expected CompleteFailure to be called for cancellation")
